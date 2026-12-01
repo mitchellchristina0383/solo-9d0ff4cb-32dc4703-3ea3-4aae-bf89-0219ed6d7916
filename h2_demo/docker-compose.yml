@@ -1,0 +1,13 @@
+services:
+  h2-drill:
+    build: .
+    image: h2-slow-disk-drill:latest
+    container_name: h2-slow-disk-drill
+    ports:
+      - "8000:8000"
+    volumes:
+      - h2-data:/data
+    restart: unless-stopped
+
+volumes:
+  h2-data:

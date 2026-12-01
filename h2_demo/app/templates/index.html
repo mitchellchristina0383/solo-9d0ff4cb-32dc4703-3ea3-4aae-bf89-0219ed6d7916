@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>慢盘背压演练 · HTTP/2 单连接多路复用</title>
+<style>
+  :root { --bg:#0f1420; --card:#182032; --line:#2a3550; --txt:#e6ebf5;
+          --muted:#8b97ad; --ok:#34d399; --warn:#fbbf24; --err:#f87171;
+          --accent:#60a5fa; --purple:#a78bfa; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt);
+         font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  header { padding:22px 28px 14px; border-bottom:1px solid var(--line); }
+  h1 { margin:0 0 6px; font-size:20px; }
+  header p { margin:0; color:var(--muted); font-size:13px; }
+  main { padding:24px 28px 60px; max-width:1180px; margin:0 auto; }
+  .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+  @media (max-width:900px){ .grid{grid-template-columns:1fr;} }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px;
+          padding:18px; }
+  .card h2 { margin:0 0 12px; font-size:15px; display:flex; justify-content:space-between; align-items:center; }
+  .btn { background:var(--accent); color:#0b1220; border:0; border-radius:8px;
+         padding:8px 14px; font-weight:600; cursor:pointer; font-size:13px; }
+  .btn:disabled { opacity:.4; cursor:not-allowed; }
+  .btn.secondary { background:var(--purple); color:#141025; }
+  .btn.ghost { background:transparent; color:var(--txt); border:1px solid var(--line); }
+  .btn.danger { background:var(--err); color:#1f0a0a; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
+  .bar { height:12px; border-radius:6px; background:#0c1120; overflow:hidden;
+         border:1px solid var(--line); margin:8px 0 4px; }
+  .fill-recv { height:100%; background:var(--accent); width:0; transition:width .15s; }
+  .fill-write { position:relative; margin-top:-12px; height:100%; background:var(--ok);
+                opacity:.85; width:0; transition:width .15s; }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:2px 14px; font-size:13px; color:var(--muted); }
+  .kv b { color:var(--txt); font-weight:600; }
+  .badge { font-size:12px; padding:2px 9px; border-radius:999px; font-weight:600; }
+  .b-running{ background:#1e3a5f;color:#93c5fd;}
+  .b-paused { background:#4a3410;color:#fbbf24;}
+  .b-done   { background:#103d2c;color:#34d399;}
+  .b-error  { background:#451414;color:#f87171;}
+  .b-idle   { background:#242c3f;color:#8b97ad;}
+  .stat-big { font-size:26px; font-weight:700; }
+  .stat-big.over { color:var(--err); }
+  .stat-big.ok { color:var(--ok); }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  td,th { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:500; }
+  .log { font:12px/1.7 ui-monospace,Menlo,Consolas,monospace; background:#0b101d;
+         border:1px solid var(--line); border-radius:8px; padding:10px 12px;
+         max-height:220px; overflow:auto; white-space:pre-wrap; color:#a9b8d4; }
+  .health-out { font:12px/1.6 ui-monospace,Menlo,monospace; white-space:pre-wrap;
+                color:var(--ok); margin-top:8px; }
+  .pill { font-size:12px; color:var(--muted); }
+  code { background:#0b101d; padding:1px 6px; border-radius:5px; }
+  .note { color:var(--muted); font-size:12.5px; margin-top:10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>慢盘背压演练 · 一条 HTTP/2 连接上的双路下载与健康检查</h1>
+  <p>Flask 控制台 + Python <code>h2</code> 客户端；两份 128 KiB 样例与健康检查复用同一条 h2c 连接。暂停任一份写盘时，另一份下载与健康响应必须照常收完，已收未写文件正文始终 ≤ 64 KiB。</p>
+</header>
+<main>
+  <div class="row">
+    <button class="btn" id="btn-start">① 开始双路下载</button>
+    <button class="btn secondary" id="btn-health">② 发送健康检查</button>
+    <button class="btn ghost" id="btn-mode">收包模式：连续</button>
+    <button class="btn ghost" id="btn-step" disabled>收一步</button>
+    <button class="btn danger" id="btn-reset">重置演练</button>
+    <span class="pill" id="conn" style="align-self:center"></span>
+  </div>
+
+  <div class="grid">
+    <div class="card" id="card-0"></div>
+    <div class="card" id="card-1"></div>
+  </div>
+
+  <div class="grid" style="margin-top:16px">
+    <div class="card">
+      <h2>流控 / 背压指标</h2>
+      <div class="kv">
+        <span>已收未写文件正文（合计）</span><b><span id="pending-now">0</span> / 65536 B</b>
+        <span>待写正文峰值（文件流）</span><b><span id="peak">0</span> B</b>
+        <span>待写峰值（含健康流）</span><b><span id="peak-total">0</span> B</b>
+        <span>每流初始窗口</span><b id="win"></b>
+        <span>64 KiB 硬上限</span><b id="invariant">待观测</b>
+        <span>健康检查结果</span><b id="health-res" style="color:var(--muted)">未发起</b>
+      </div>
+      <div class="note">峰值 = 所有文件流 DATA 已到、但尚未 fsync 落盘的字节数最大值。WINDOW_UPDATE 只在落盘后发出，因此暂停写盘会通过 HTTP/2 流控自动顶住对应流。</div>
+    </div>
+    <div class="card">
+      <h2>事件日志</h2>
+      <div class="log" id="log">（暂无）</div>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const fmt = n => n.toLocaleString('en-US');
+let lastState = null;
+
+async function post(url){
+  const r = await fetch(url, {method:'POST'});
+  const j = await r.json();
+  render(j);
+  return j;
+}
+async function postJson(url, body){
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
+                              body: JSON.stringify(body)});
+  const j = await r.json();
+  render(j);
+}
+
+function badge(s){ return `<span class="badge b-${s.status}">${
+  {idle:'未开始',running:'下载中',paused:'已暂停',done:'已完成',error:'错误'}[s.status]||s.status
+}</span>`; }
+
+function fileCard(f, idx){
+  const total = f.content_length || 131072;
+  const recvPct = (f.received/total*100).toFixed(1);
+  const wrPct  = (f.written/total*100).toFixed(1);
+  const sha = f.sha_ok === null ? '—' : (f.sha_ok ?
+     `<span style="color:var(--ok)">逐字节一致 ✓</span>` :
+     `<span style="color:var(--err)">不一致 ✗</span>`);
+  return `<h2>${f.name}（流 #${f.stream}） ${badge(f)}</h2>
+    <div class="bar"><div class="fill-recv" style="width:${recvPct}%"></div></div>
+    <div class="bar" style="margin-top:-13px;background:transparent;border:0">
+      <div class="fill-write" style="width:${wrPct}%"></div></div>
+    <div class="kv">
+      <span>已接收</span><b>${fmt(f.received)} / ${fmt(total)} B（${recvPct}%）</b>
+      <span>已写盘</span><b>${fmt(f.written)} B（${wrPct}%）</b>
+      <span>待写（已收未写）</span><b style="color:${f.pending?'var(--warn)':'var(--ok)'}">${fmt(f.pending)} B</b>
+      <span>sha256 校验</span><b>${sha}${f.error?` <span style="color:var(--err)">${f.error}</span>`:''}</b>
+    </div>
+    <div class="row" style="margin:12px 0 0">
+      <button class="btn ghost" onclick="post('/api/pause/${idx}')"
+        ${f.paused||f.status==='done'||f.status==='idle'?'disabled':''}>暂停写盘</button>
+      <button class="btn" onclick="post('/api/resume/${idx}')"
+        ${!f.paused?'disabled':''}>恢复写盘</button>
+    </div>`;
+}
+
+function render(s){
+  lastState = s;
+  $('#conn').textContent = s.connected ? '● h2c 连接已建立' : '○ 连接未建立';
+  $('#conn').style.color = s.connected ? 'var(--ok)' : 'var(--muted)';
+  s.files.forEach((f,i)=>{ $('#card-'+i).innerHTML = fileCard(f,i); });
+  $('#pending-now').textContent = fmt(s.pending_file_bytes);
+  $('#peak').textContent = fmt(s.peak_pending);
+  $('#peak-total').textContent = fmt(s.peak_pending_total);
+  $('#win').textContent = fmt(s.stream_window) + ' B / 流，连接窗口 65535 B';
+  const inv = $('#invariant');
+  if (s.violations.length){
+    inv.textContent = '违反！' + s.violations.length + ' 次';
+    inv.style.color = 'var(--err)';
+  } else if (s.peak_pending > 0){
+    inv.textContent = '全程未违反 ✓（峰值 ' + fmt(s.peak_pending) + ' B）';
+    inv.style.color = 'var(--ok)';
+  }
+  $('#pending-now').parentElement;
+  $('#btn-mode').textContent = '收包模式：' + (s.step_mode ? '分步（点击收一步）' : '连续');
+  $('#btn-step').disabled = !s.step_mode;
+  $('#btn-start').disabled = s.started;
+  $('#log').textContent = s.events.join('\n') || '（暂无）';
+}
+
+$('#btn-start').onclick = () => post('/api/start');
+$('#btn-reset').onclick = () => post('/api/reset');
+$('#btn-step').onclick = () => post('/api/step');
+$('#btn-mode').onclick = async () => {
+  await postJson('/api/mode', {step: !lastState.step_mode});
+};
+$('#btn-health').onclick = async () => {
+  const j = await post('/api/health');
+  const r = j.result;
+  $('#health-res').innerHTML = r.error
+    ? `<span style="color:var(--err)">流 #${r.stream} ${r.error}</span>`
+    : `流 #${r.stream} → ${r.body.replace(/</g,'&lt;')}`;
+  $('#health-res').style.color = r.error ? 'var(--err)' : 'var(--ok)';
+};
+
+(async function poll(){
+  try { const r = await fetch('/api/state'); render(await r.json()); }
+  catch(e){}
+  setTimeout(poll, 500);
+})();
+</script>
+</body>
+</html>
