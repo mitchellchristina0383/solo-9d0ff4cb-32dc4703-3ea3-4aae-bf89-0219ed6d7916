@@ -48,6 +48,17 @@ def resume(index):
     return jsonify(engine.snapshot())
 
 
+@app.post("/api/fault/<int:index>")
+def fault(index):
+    """Arm/disarm the one-shot write-fault injection for file index 0/1."""
+    body = request.get_json(silent=True) or {}
+    armed = bool(body.get("armed", True))
+    if index not in (0, 1):
+        return jsonify({"error": "ValueError", "detail": "file index must be 0 or 1"}), 400
+    engine.call(engine.set_fault(index, armed))
+    return jsonify(engine.snapshot())
+
+
 @app.post("/api/health")
 def health():
     result = engine.call(engine.health_check())

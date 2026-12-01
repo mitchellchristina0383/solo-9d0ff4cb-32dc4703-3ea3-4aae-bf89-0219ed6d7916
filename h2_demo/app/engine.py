@@ -18,6 +18,19 @@ Back-pressure model
 * The hard invariant -- total received-but-unwritten *file* body <= 64 KiB --
   is asserted on every DATA event and exposed in the UI together with the
   observed peak.
+
+Failure handling
+----------------
+If a file write/open/fsync fails on one stream (a real disk error or the
+web UI's fault injection), that stream is failed *immediately*: its status
+becomes ``error``, its file handle is closed and the same-name partial file
+written by this attempt is removed.  Every byte the stream received but did
+not durably write -- the queued body, the chunk in flight and all DATA frames
+that arrive afterwards -- is discarded and its flow-control quota (both the
+per-stream and the connection window) is returned through
+``acknowledge_received_data``.  The writer loop never lets one stream's
+exception kill the drainer, so the other file stream keeps draining on the
+same h2 connection and health-check streams keep being answered.
 """
 from __future__ import annotations
 
@@ -50,11 +63,14 @@ class Stream:
     kind: str                     # "file" | "health"
     name: str = ""
     path: str = ""
+    index: int = -1               # position in FILES for file streams
     queue: deque = field(default_factory=deque)
     paused: bool = False
     ended: bool = False
     received: int = 0
     written: int = 0
+    discarded: int = 0            # body bytes thrown away after this stream failed
+    written_chunks: int = 0       # successful write iterations (fault injection)
     content_length: Optional[int] = None
     want_sha: Optional[str] = None
     got_sha: Optional[str] = None
@@ -65,7 +81,9 @@ class Stream:
 
     @property
     def pending(self) -> int:
-        return self.received - self.written
+        # Received body that is still buffered in memory (not written to disk
+        # and not deliberately discarded after a failure).
+        return max(0, self.received - self.written - self.discarded)
 
 
 class H2Engine:
@@ -101,6 +119,8 @@ class H2Engine:
         self.step_mode = False
         self.step_gate = asyncio.Event()
         self.wake = asyncio.Event()
+        # File indices (0/1) with a one-shot injected write fault armed.
+        self.fault_armed: set[int] = set()
         self.peak_pending = 0                 # file bodies only
         self.peak_pending_total = 0           # incl. health bodies
         self.violations: list[str] = []
@@ -155,9 +175,10 @@ class H2Engine:
         await self._connect()
         if self.started:
             return
-        for path, name in FILES:
+        for i, (path, name) in enumerate(FILES):
             sid = self.conn.get_next_available_stream_id()
-            st = Stream(sid=sid, kind="file", name=name, path=path, status="running")
+            st = Stream(sid=sid, kind="file", name=name, path=path, index=i,
+                        status="running")
             self.streams[sid] = st
             self.file_ids.append(sid)
             self.conn.send_headers(
@@ -176,9 +197,30 @@ class H2Engine:
     async def set_paused(self, index: int, paused: bool) -> None:
         sid = self.file_ids[index]
         st = self.streams[sid]
+        if st.status == "error":
+            # A failed stream is terminal for this run; pause/resume must not
+            # overwrite its error state or revive its drained writer.
+            self._log(f"{st.name} 已失败，忽略{'暂停' if paused else '恢复'}操作")
+            return
         st.paused = paused
         st.status = "paused" if paused else ("done" if st.ended and st.pending == 0 else "running")
         self._log(f"{st.name} {'暂停写盘' if paused else '恢复写盘'}（流 {sid}）")
+        self.wake.set()
+
+    async def set_fault(self, index: int, armed: bool) -> None:
+        """Arm/disarm the one-shot write fault injection for file ``index``.
+
+        Armed faults fire inside ``_drain`` on the second write attempt of
+        that stream, so the first 8 KiB chunk is really flushed+fsync'ed and a
+        same-name partial file exists for the failure cleanup to remove.
+        """
+        name = FILES[index][1]
+        if armed:
+            self.fault_armed.add(index)
+            self._log(f"已为 {name} 武装写盘故障注入：下一次写盘将报错（一次性）")
+        else:
+            self.fault_armed.discard(index)
+            self._log(f"已取消 {name} 的写盘故障注入")
         self.wake.set()
 
     async def health_check(self) -> dict:
@@ -295,6 +337,18 @@ class H2Engine:
             st = self.streams.get(event.stream_id)
             if not st:
                 return
+            if st.kind == "file" and st.status == "error":
+                # This stream already failed its disk write: drop every later
+                # body byte and return its flow-control quota immediately so
+                # the server keeps pushing the OTHER streams (and the shared
+                # connection window stays healthy).
+                st.received += len(event.data)
+                st.discarded += len(event.data)
+                try:
+                    self.conn.acknowledge_received_data(len(event.data), st.sid)
+                except Exception:
+                    pass
+                return
             st.queue.append(event.data)
             st.received += len(event.data)
             if st.kind == "health":
@@ -337,27 +391,130 @@ class H2Engine:
                 pass
             self.wake.clear()
             for st in list(self.streams.values()):
-                await self._drain(st)
+                try:
+                    await self._drain(st)
+                except Exception as exc:  # noqa: BLE001 - one bad stream must not kill the writer
+                    self._log(
+                        f"writer 处理 {st.name or f'stream {st.sid}'} 时异常: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    if st.status != "error":
+                        await self._fail_stream(st, exc)
+
+    def _maybe_inject_fault(self, st: Stream) -> None:
+        """Raise the armed one-shot write fault at the realistic moment.
+
+        The fault fires on the second write attempt of the armed file stream:
+        the first 8 KiB chunk has already been written, flushed and fsynced,
+        so a same-name partial file exists -- exactly the residual the failure
+        path must clean up.
+        """
+        if st.kind != "file" or st.index not in self.fault_armed:
+            return
+        if st.written_chunks < 1:
+            return
+        self.fault_armed.discard(st.index)
+        raise OSError(f"injected disk write failure while writing {st.name}")
+
+    async def _fail_stream(self, st: Stream, exc: BaseException) -> None:
+        """Fail one stream in place and release every window quota it holds.
+
+        Steps (all on the engine loop, so no other task can observe a
+        half-updated stream):
+          1. mark the stream ``error`` immediately (the UI stops showing
+             "downloading");
+          2. close the file handle and unlink this attempt's same-name partial
+             file;
+          3. discard all received-but-unwritten body bytes (queued chunks plus
+             the chunk being processed) and acknowledge them so h2 emits the
+             stream/connection WINDOW_UPDATEs;
+          4. flush the WINDOW_UPDATEs.  DATA frames arriving afterwards for
+             this stream are discarded and acked in ``_dispatch``.
+        The connection and every other stream keep running.
+        """
+        if st.status == "error":
+            return
+        reason = f"{type(exc).__name__}: {exc}"
+        st.status = "error"
+        st.error = f"写盘失败：{reason}" if st.kind == "file" else f"流失败：{reason}"
+        st.paused = False
+        st.done_at = time.time()
+
+        if st.fh is not None:
+            try:
+                st.fh.close()
+            except OSError:
+                pass
+            st.fh = None
+
+        residual_note = "非文件流，无残件"
+        if st.kind == "file":
+            path = os.path.join(self.download_dir, st.name)
+            try:
+                os.remove(path)
+                residual_note = f"已删除本次写出的同名残件 {st.name}"
+            except FileNotFoundError:
+                residual_note = f"无同名残件（{st.name} 未落盘）"
+            except OSError as rm_exc:
+                # e.g. the path is a directory created by an external setup;
+                # never recursively delete anything we did not write.
+                residual_note = f"同名残件 {st.name} 删除失败: {type(rm_exc).__name__}: {rm_exc}"
+                self._log(f"[故障处理] {residual_note}")
+
+        # received - written counts exactly the bytes never durably persisted
+        # and therefore never acknowledged through the write path (this covers
+        # the queued chunks AND the chunk popped when the write raised).
+        unwritten = max(0, st.received - st.written - st.discarded)
+        st.queue.clear()
+        st.discarded += unwritten
+        if unwritten:
+            try:
+                # One call feeds both the connection (sid 0) and the stream
+                # window managers; h2 coalesces the resulting WINDOW_UPDATEs.
+                self.conn.acknowledge_received_data(unwritten, st.sid)
+            except Exception as ack_exc:  # noqa: BLE001
+                self._log(
+                    f"[故障处理] 归还流 {st.sid} 窗口额度失败: "
+                    f"{type(ack_exc).__name__}: {ack_exc}"
+                )
+        try:
+            await self._flush()
+        except Exception as flush_exc:  # noqa: BLE001
+            self._log(f"[故障处理] 窗口更新刷新失败: {type(flush_exc).__name__}: {flush_exc}")
+
+        self._log(
+            f"[故障处理] {st.name or f'流 {st.sid}'}（流 #{st.sid}）当场标记失败：{reason}；"
+            f"丢弃待写/在途正文 {unwritten} B 并归还连接与流窗口额度；{residual_note}"
+        )
+        self.wake.set()
 
     async def _drain(self, st: Stream) -> None:
         if st.kind == "file" and st.paused:
             return
         wrote_any = False
-        while st.queue and not (st.kind == "file" and st.paused):
-            chunk = st.queue.popleft()
-            if st.kind == "file":
-                if st.fh is None:
-                    st.fh = open(os.path.join(self.download_dir, st.name), "wb")
-                st.fh.write(chunk)
-                st.fh.flush()
-                os.fsync(st.fh.fileno())
-            st.written += len(chunk)
-            try:
-                # Only now do we return flow-control window to the server.
-                self.conn.acknowledge_received_data(len(chunk), st.sid)
-            except Exception:
-                pass
-            wrote_any = True
+        try:
+            while st.queue and not (st.kind == "file" and st.paused):
+                chunk = st.queue.popleft()
+                if st.kind == "file":
+                    # A write/open/fsync failure (real disk error or the armed
+                    # injection) is contained to THIS stream by _fail_stream.
+                    self._maybe_inject_fault(st)
+                    if st.fh is None:
+                        st.fh = open(os.path.join(self.download_dir, st.name), "wb")
+                    st.fh.write(chunk)
+                    st.fh.flush()
+                    os.fsync(st.fh.fileno())
+                    st.written_chunks += 1
+                st.written += len(chunk)
+                try:
+                    # Only now do we return flow-control window to the server.
+                    self.conn.acknowledge_received_data(len(chunk), st.sid)
+                except Exception:
+                    pass
+                wrote_any = True
+        except Exception as exc:  # noqa: BLE001 - route to the stream failure handler
+            await self._fail_stream(st, exc)
+            return
         if wrote_any:
             await self._flush()
         if st.ended and not st.queue and st.status not in ("done", "error"):
@@ -392,33 +549,47 @@ class H2Engine:
     # ---- snapshot for the UI -----------------------------------------------
     def snapshot(self) -> dict:
         def build() -> dict:
-            file_streams = [self.streams[i] for i in self.file_ids]
+            # Always expose the two file cards (idle placeholders before the
+            # run starts) so the fault-injection controls are reachable first.
+            views: list[Stream] = []
+            for i, (path, name) in enumerate(FILES):
+                sid = self.file_ids[i] if i < len(self.file_ids) else None
+                st = self.streams.get(sid) if sid is not None else None
+                if st is None:
+                    st = Stream(sid=0, kind="file", name=name, path=path,
+                                index=i, status="idle")
+                views.append(st)
             return {
                 "connected": self.connected,
                 "started": self.started,
                 "step_mode": self.step_mode,
                 "limit": LIMIT,
                 "stream_window": STREAM_WINDOW,
-                "pending_file_bytes": sum(s.pending for s in file_streams),
+                "faults_armed": sorted(self.fault_armed),
+                "pending_file_bytes": sum(s.pending for s in views),
                 "peak_pending": self.peak_pending,
                 "peak_pending_total": self.peak_pending_total,
                 "violations": list(self.violations),
                 "events": list(reversed(self.events_log)),
                 "files": [
                     {
+                        "index": i,
                         "name": s.name,
                         "stream": s.sid,
                         "status": s.status,
                         "paused": s.paused,
+                        "ended": s.ended,
+                        "fault_armed": i in self.fault_armed,
                         "received": s.received,
                         "written": s.written,
                         "pending": s.pending,
+                        "discarded": s.discarded,
                         "content_length": s.content_length,
                         "sha_ok": (s.got_sha == s.want_sha) if s.got_sha else None,
                         "sha256": s.got_sha,
                         "error": s.error,
                     }
-                    for s in file_streams
+                    for i, s in enumerate(views)
                 ],
             }
         return self._submit(_coro(build)).result(timeout=5)

@@ -26,6 +26,10 @@
   .btn.secondary { background:var(--purple); color:#141025; }
   .btn.ghost { background:transparent; color:var(--txt); border:1px solid var(--line); }
   .btn.danger { background:var(--err); color:#1f0a0a; }
+  .btn.warn { background:var(--warn); color:#2a1d05; }
+  .btn.armed { background:var(--err); color:#1f0a0a; box-shadow:0 0 0 2px rgba(248,113,113,.35); }
+  .fault-tag { font-size:11px; color:var(--warn); border:1px solid var(--warn);
+               border-radius:999px; padding:0 8px; margin-left:6px; }
   .row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
   .bar { height:12px; border-radius:6px; background:#0c1120; overflow:hidden;
          border:1px solid var(--line); margin:8px 0 4px; }
@@ -59,11 +63,12 @@
 <body>
 <header>
   <h1>慢盘背压演练 · 一条 HTTP/2 连接上的双路下载与健康检查</h1>
-  <p>Flask 控制台 + Python <code>h2</code> 客户端；两份 128 KiB 样例与健康检查复用同一条 h2c 连接。暂停任一份写盘时，另一份下载与健康响应必须照常收完，已收未写文件正文始终 ≤ 64 KiB。</p>
+  <p>Flask 控制台 + Python <code>h2</code> 客户端；两份 128 KiB 样例与健康检查复用同一条 h2c 连接。暂停任一份写盘时，另一份下载与健康响应必须照常收完，已收未写文件正文始终 ≤ 64 KiB。任一路写盘报错时，出错路当场标失败、删除同名残件并丢弃/归还其窗口额度，另一路在原连接上收完并通过 sha256 校验。</p>
 </header>
 <main>
   <div class="row">
     <button class="btn" id="btn-start">① 开始双路下载</button>
+    <button class="btn warn" id="btn-fault-demo">🧪 单路写盘故障演练（sample1）</button>
     <button class="btn secondary" id="btn-health">② 发送健康检查</button>
     <button class="btn ghost" id="btn-mode">收包模式：连续</button>
     <button class="btn ghost" id="btn-step" disabled>收一步</button>
@@ -87,7 +92,7 @@
         <span>64 KiB 硬上限</span><b id="invariant">待观测</b>
         <span>健康检查结果</span><b id="health-res" style="color:var(--muted)">未发起</b>
       </div>
-      <div class="note">峰值 = 所有文件流 DATA 已到、但尚未 fsync 落盘的字节数最大值。WINDOW_UPDATE 只在落盘后发出，因此暂停写盘会通过 HTTP/2 流控自动顶住对应流。</div>
+      <div class="note">峰值 = 所有文件流 DATA 已到、但尚未 fsync 落盘的字节数最大值。WINDOW_UPDATE 只在落盘后发出，因此暂停写盘会通过 HTTP/2 流控自动顶住对应流。<b style="color:var(--warn)">故障演练</b>：点任一文件卡片上的「注入写盘故障」（或顶部「🧪 单路写盘故障演练」），该路会在写出首个 8 KiB 块后报写盘错误——出错路立即标红、删除同名残件、丢弃待写及后续正文并归还窗口；另一路与健康检查在原连接上不受影响。</div>
     </div>
     <div class="card">
       <h2>事件日志</h2>
@@ -112,6 +117,7 @@ async function postJson(url, body){
                               body: JSON.stringify(body)});
   const j = await r.json();
   render(j);
+  return j;
 }
 
 function badge(s){ return `<span class="badge b-${s.status}">${
@@ -122,10 +128,19 @@ function fileCard(f, idx){
   const total = f.content_length || 131072;
   const recvPct = (f.received/total*100).toFixed(1);
   const wrPct  = (f.written/total*100).toFixed(1);
+  const streamLabel = f.stream ? `流 #${f.stream}` : '未发起';
   const sha = f.sha_ok === null ? '—' : (f.sha_ok ?
      `<span style="color:var(--ok)">逐字节一致 ✓</span>` :
      `<span style="color:var(--err)">不一致 ✗</span>`);
-  return `<h2>${f.name}（流 #${f.stream}） ${badge(f)}</h2>
+  const faultBtn = f.status === 'done' || f.status === 'error'
+    ? `<button class="btn ghost" disabled title="重置演练后可再次注入">注入写盘故障</button>`
+    : (f.fault_armed
+      ? `<button class="btn armed" onclick="toggleFault(${idx},false)">取消故障注入</button>`
+      : `<button class="btn warn" onclick="toggleFault(${idx},true)">注入写盘故障</button>`);
+  const discardedLine = f.discarded > 0
+    ? `<span>已丢弃（故障正文）</span><b style="color:var(--err)">${fmt(f.discarded)} B（窗口已归还）</b>`
+    : '';
+  return `<h2>${f.name}（${streamLabel}） ${badge(f)}${f.fault_armed ? '<span class="fault-tag">故障已武装</span>' : ''}</h2>
     <div class="bar"><div class="fill-recv" style="width:${recvPct}%"></div></div>
     <div class="bar" style="margin-top:-13px;background:transparent;border:0">
       <div class="fill-write" style="width:${wrPct}%"></div></div>
@@ -133,15 +148,21 @@ function fileCard(f, idx){
       <span>已接收</span><b>${fmt(f.received)} / ${fmt(total)} B（${recvPct}%）</b>
       <span>已写盘</span><b>${fmt(f.written)} B（${wrPct}%）</b>
       <span>待写（已收未写）</span><b style="color:${f.pending?'var(--warn)':'var(--ok)'}">${fmt(f.pending)} B</b>
+      ${discardedLine}
       <span>sha256 校验</span><b>${sha}${f.error?` <span style="color:var(--err)">${f.error}</span>`:''}</b>
     </div>
     <div class="row" style="margin:12px 0 0">
       <button class="btn ghost" onclick="post('/api/pause/${idx}')"
-        ${f.paused||f.status==='done'||f.status==='idle'?'disabled':''}>暂停写盘</button>
+        ${f.paused||f.status==='done'||f.status==='idle'||f.status==='error'?'disabled':''}>暂停写盘</button>
       <button class="btn" onclick="post('/api/resume/${idx}')"
-        ${!f.paused?'disabled':''}>恢复写盘</button>
+        ${!f.paused||f.status==='error'?'disabled':''}>恢复写盘</button>
+      ${faultBtn}
     </div>`;
 }
+
+window.toggleFault = async (idx, armed) => {
+  await postJson(`/api/fault/${idx}`, {armed});
+};
 
 function render(s){
   lastState = s;
@@ -170,16 +191,34 @@ function render(s){
 $('#btn-start').onclick = () => post('/api/start');
 $('#btn-reset').onclick = () => post('/api/reset');
 $('#btn-step').onclick = () => post('/api/step');
+$('#btn-fault-demo').onclick = async () => {
+  // One-click web drill: fresh run -> arm the write fault on sample1 (index 0)
+  // -> start both downloads. The poll loop renders the failure and the other
+  // stream's completion.
+  await post('/api/reset');
+  await postJson('/api/fault/0', {armed: true});
+  await post('/api/start');
+};
 $('#btn-mode').onclick = async () => {
   await postJson('/api/mode', {step: !lastState.step_mode});
 };
 $('#btn-health').onclick = async () => {
-  const j = await post('/api/health');
-  const r = j.result;
-  $('#health-res').innerHTML = r.error
-    ? `<span style="color:var(--err)">流 #${r.stream} ${r.error}</span>`
-    : `流 #${r.stream} → ${r.body.replace(/</g,'&lt;')}`;
-  $('#health-res').style.color = r.error ? 'var(--err)' : 'var(--ok)';
+  const el = $('#health-res');
+  el.textContent = '请求中…';
+  el.style.color = 'var(--muted)';
+  try {
+    const r = await fetch('/api/health', {method:'POST'});
+    const j = await r.json();
+    if (j.state) render(j.state);
+    const res = j.result || {};
+    el.innerHTML = res.error
+      ? `<span style="color:var(--err)">流 #${res.stream} ${res.error}</span>`
+      : `流 #${res.stream} → ${(res.body || '').replace(/</g,'&lt;')}`;
+    el.style.color = res.error ? 'var(--err)' : 'var(--ok)';
+  } catch (e) {
+    el.textContent = '健康检查请求失败：' + e;
+    el.style.color = 'var(--err)';
+  }
 };
 
 (async function poll(){
